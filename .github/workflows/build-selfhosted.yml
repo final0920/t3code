@@ -1,0 +1,355 @@
+name: Build Self-Hosted CLI (macOS ARM64 & Windows x64)
+
+on:
+  push:
+    branches:
+      - selfhosted
+  workflow_dispatch:
+    inputs:
+      version_suffix:
+        description: "Optional version suffix (default: selfhosted.<run_number>)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-selfhosted-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build_bundle:
+    name: Build Web + Server JS Bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/scripts...
+
+      - name: Resolve build version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="$(node -p 'require("./apps/server/package.json").version')"
+          suffix="${{ inputs.version_suffix }}"
+          if [[ -z "$suffix" ]]; then
+            suffix="selfhosted.${{ github.run_number }}"
+          fi
+          version="${base}-${suffix}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Build version: $version"
+
+      - name: Build Web + Server bundle (zero telemetry, zero cloud config)
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          T3CODE_TELEMETRY_CHANNEL: dev
+          T3CODE_TELEMETRY_ENABLED: "false"
+          DO_NOT_TRACK: "1"
+        run: |
+          set -euo pipefail
+          vp run --filter t3 build
+          node scripts/apply-web-brand-assets.ts production apps/server/dist/client
+
+      - name: Verify zero telemetry endpoints or keys in bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -rnE "ingest\.t3\.codes|phc_XOWci4oZP4VvLiEyrFqkFjP4CZn55mjYYBMREK5Wd6m" apps/server/dist; then
+            echo "::error::Telemetry endpoint or PostHog key found in apps/server/dist!"
+            exit 1
+          fi
+          echo "Verified: zero telemetry endpoints or keys in apps/server/dist."
+
+      - name: Stage web asset manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest=apps/server/dist/client/.vite/manifest.json
+          if [[ -f "$manifest" ]]; then
+            cp "$manifest" apps/server/dist/client/vite-manifest.release.json
+          fi
+
+      - name: Upload Web + Server bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-web-bundle
+          path: apps/server/dist
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
+
+  build_mac_arm64:
+    name: Build CLI Archive (macOS ARM64)
+    needs: [build_bundle]
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=t3... --filter=@t3tools/scripts...
+
+      - name: Cache resource monitor
+        id: resource_monitor_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native/resource-monitor/target/aarch64-apple-darwin/release/t3-resource-monitor
+          key: resource-monitor-aarch64-apple-darwin-${{ hashFiles('.cargo/config.toml', 'native/resource-monitor/Cargo.lock', 'native/resource-monitor/Cargo.toml', 'native/resource-monitor/build.rs', 'native/resource-monitor/src/**') }}
+
+      - name: Setup Rust
+        if: steps.resource_monitor_cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+
+      - name: Build resource monitor
+        if: steps.resource_monitor_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target aarch64-apple-darwin
+
+      - name: Download Web + Server bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-web-bundle
+          path: apps/server/dist
+
+      - name: Restore web asset manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          client=apps/server/dist/client
+          if [[ -f "$client/vite-manifest.release.json" ]]; then
+            mkdir -p "$client/.vite"
+            mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
+          fi
+
+      - name: Stage resource monitor
+        shell: bash
+        run: |
+          set -euo pipefail
+          target_dir="$RUNNER_TEMP/cli-resource-monitor/darwin-arm64"
+          mkdir -p "$target_dir"
+          cp native/resource-monitor/target/aarch64-apple-darwin/release/t3-resource-monitor "$target_dir/t3-resource-monitor"
+
+      - name: Build single-executable (macOS ARM64)
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.build_bundle.outputs.version }}
+          T3CODE_TELEMETRY_CHANNEL: dev
+        run: node apps/server/scripts/cli.ts build-exe --verbose
+
+      - name: Assemble CLI archive (macOS ARM64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/build-cli-archive.ts \
+            --platform mac \
+            --arch arm64 \
+            --version "${{ needs.build_bundle.outputs.version }}" \
+            --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" \
+            --output-dir release-cli
+
+      - name: Smoke-test CLI archive (macOS ARM64)
+        shell: bash
+        run: node scripts/smoke-cli-archive.ts --archive release-cli/* --expect-version "${{ needs.build_bundle.outputs.version }}"
+
+      - name: Upload macOS ARM64 archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-mac-arm64
+          path: release-cli/*
+          if-no-files-found: error
+          compression-level: 0
+
+  build_win_x64:
+    name: Build CLI Archive (Windows x64)
+    needs: [build_bundle]
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        env:
+          VP_DOWNLOAD_TIMEOUT: "120"
+        with:
+          node-version-file: package.json
+          cache: false
+          run-install: false
+
+      - name: Resolve pnpm cache path
+        id: pnpm_cache_path
+        shell: bash
+        run: echo "path=$(vp pm cache dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.pnpm_cache_path.outputs.path }}
+          key: pnpm-win-x64-selfhosted-v1-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json') }}
+          restore-keys: |
+            pnpm-win-x64-selfhosted-v1-
+
+      - name: Install dependencies
+        shell: bash
+        run: vp install --filter=t3... --filter=@t3tools/scripts...
+
+      - name: Cache resource monitor
+        id: resource_monitor_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native/resource-monitor/target/x86_64-pc-windows-msvc/release/t3-resource-monitor.exe
+          key: resource-monitor-x86_64-pc-windows-msvc-${{ hashFiles('.cargo/config.toml', 'native/resource-monitor/Cargo.lock', 'native/resource-monitor/Cargo.toml', 'native/resource-monitor/build.rs', 'native/resource-monitor/src/**') }}
+
+      - name: Setup Rust
+        if: steps.resource_monitor_cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build resource monitor
+        if: steps.resource_monitor_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target x86_64-pc-windows-msvc
+
+      - name: Download Web + Server bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-web-bundle
+          path: apps/server/dist
+
+      - name: Restore web asset manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          client=apps/server/dist/client
+          if [[ -f "$client/vite-manifest.release.json" ]]; then
+            mkdir -p "$client/.vite"
+            mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
+          fi
+
+      - name: Stage resource monitor
+        shell: bash
+        run: |
+          set -euo pipefail
+          target_dir="$RUNNER_TEMP/cli-resource-monitor/win32-x64"
+          mkdir -p "$target_dir"
+          cp native/resource-monitor/target/x86_64-pc-windows-msvc/release/t3-resource-monitor.exe "$target_dir/t3-resource-monitor.exe"
+
+      - name: Build single-executable (Windows x64)
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.build_bundle.outputs.version }}
+          T3CODE_TELEMETRY_CHANNEL: dev
+        run: node apps/server/scripts/cli.ts build-exe --verbose
+
+      - name: Assemble CLI archive (Windows x64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/build-cli-archive.ts \
+            --platform win \
+            --arch x64 \
+            --version "${{ needs.build_bundle.outputs.version }}" \
+            --resource-monitor-dir "$RUNNER_TEMP/cli-resource-monitor" \
+            --output-dir release-cli
+
+      - name: Smoke-test CLI archive (Windows x64)
+        shell: bash
+        run: node scripts/smoke-cli-archive.ts --archive release-cli/* --expect-version "${{ needs.build_bundle.outputs.version }}"
+
+      - name: Upload Windows x64 archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-win-x64
+          path: release-cli/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish_release:
+    name: Publish GitHub Release
+    needs: [build_bundle, build_mac_arm64, build_win_x64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS ARM64 archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cli-mac-arm64
+          path: release-assets
+
+      - name: Download Windows x64 archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cli-win-x64
+          path: release-assets
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum t3-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.build_bundle.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          notes=$(cat <<'EOF'
+          Self-hosted clean build of T3 Code (Web + Server single-executable CLI, zero Electron).
+
+          ### Changes vs upstream
+          - Permanently disabled product analytics (`AnalyticsService` replaced with zero-network no-op; removed default `ingest.t3.codes` host and PostHog key).
+          - Permanently disabled T3 Connect / Axiom relay tracing (`isRelayTracingEnabled` returns `false`).
+          - Built without Clerk, T3 Connect relay, or Axiom tracing credentials.
+          - Smoke-tested natively on both `macos-15` (ARM64) and `windows-2025` (x64).
+
+          ### Quick start
+          - **macOS (Apple Silicon)**: extract `t3-*-darwin-arm64.tar.gz`, then run `./t3 serve --lan` (or `./t3`).
+          - **Windows (x64)**: extract `t3-*-win32-x64.zip`, then run `.\t3.exe serve --lan` (or `.\t3.exe`).
+          EOF
+          )
+          gh release create "$tag" release-assets/* \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "T3 Code Self-Hosted ${tag}" \
+            --notes "$notes"
