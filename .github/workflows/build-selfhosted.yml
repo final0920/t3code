@@ -96,7 +96,7 @@ jobs:
   build_mac_arm64:
     name: Build CLI Archive (macOS ARM64)
     needs: [build_bundle]
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 40
     steps:
       - name: Checkout
@@ -341,7 +341,7 @@ jobs:
           - Permanently disabled product analytics (`AnalyticsService` replaced with zero-network no-op; removed default `ingest.t3.codes` host and PostHog key).
           - Permanently disabled T3 Connect / Axiom relay tracing (`isRelayTracingEnabled` returns `false`).
           - Built without Clerk, T3 Connect relay, or Axiom tracing credentials.
-          - Smoke-tested natively on both `macos-15` (ARM64) and `windows-2025` (x64).
+          - Smoke-tested natively on both `macos-latest` (ARM64) and `windows-2025` (x64).
 
           ### Quick start
           - **macOS (Apple Silicon)**: extract `t3-*-darwin-arm64.tar.gz`, then run `./t3 serve --lan` (or `./t3`).
